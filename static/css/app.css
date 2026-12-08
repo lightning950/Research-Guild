@@ -1314,17 +1314,21 @@ body {
 
 .dialogue {
   flex: none;
-  margin: 4px 0 0;
-  padding: 7px 28px 6px 10px;
+  margin: 10px 0 0;
+  padding: 9px 28px 6px 10px;
   height: 58px;
   min-height: 58px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .dialogue__text {
   margin: 0;
   font-size: 18px;
   line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .dialogue__name {

@@ -219,7 +219,14 @@ def research_subquestion(sub_question, index=0, on_event=None, guard=None):
     """
     agent = researcher_id(index)
     print(f"Researching: {sub_question}")
-    urls = find_urls(sub_question, num_results=4, on_event=on_event, agent=agent)
+    if agent:
+        _state(on_event, agent, "searching", "Searching the archives...")
+    hits, error = web_sources.search(sub_question, max_results=8)
+    if error:
+        print(f"  Search problem for {sub_question!r}: {error}")
+    if agent:
+        _state(on_event, agent, "searching",
+               f"Found {len(hits)} promising sources.", urls_found=len(hits))
 
     content = ""
     sources = []
@@ -228,7 +235,7 @@ def research_subquestion(sub_question, index=0, on_event=None, guard=None):
                url=_short_url(url), done=done, total=total)
 
     pages, problems = web_sources.gather_urls(
-        urls, want=3, guard=guard, on_page=on_page, query=sub_question
+        hits, want=3, guard=guard, on_page=on_page, query=sub_question
     )
     for page in pages:
         content += f"\n\n---\nSource: {page['url']}\n\n{page['text'][:3000]}"
@@ -236,7 +243,7 @@ def research_subquestion(sub_question, index=0, on_event=None, guard=None):
 
     if not content:
         _state(on_event, agent, "failed", "Found nothing usable.",
-               done=len(urls), total=len(urls))
+               done=len(hits), total=len(hits))
         return {"question": sub_question, "summary": "No usable content found.", "sources": []}
 
     prompt = f"""
@@ -253,7 +260,7 @@ Content:
 """
     _state(on_event, agent, "typing",
            f"Writing up {len(sources)} sources...",
-           done=len(urls), total=len(urls), sources_used=len(sources))
+           done=len(hits), total=len(hits), sources_used=len(sources))
     summary_text = _groq_chat(
         prompt, on_event, agent, "Summary call failed",
         model="openai/gpt-oss-20b", fallback_model="openai/gpt-oss-120b",

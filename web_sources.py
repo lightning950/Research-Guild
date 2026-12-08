@@ -24,7 +24,7 @@ try:
     import trafilatura
     from trafilatura.settings import use_config
     _TRAF_CONFIG = use_config()
-    _TRAF_CONFIG.set("DEFAULT", "DOWNLOAD_TIMEOUT", "10")
+    _TRAF_CONFIG.set("DEFAULT", "DOWNLOAD_TIMEOUT", "6")
 except ImportError:
     trafilatura = None
     _TRAF_CONFIG = None
@@ -33,7 +33,7 @@ except ImportError:
 BLOCKED_DOMAINS = ["facebook.com", "twitter.com", "x.com", "instagram.com",
                    "linkedin.com", "tiktok.com", "pinterest.com"]
 AGENT_REACH_ENABLED = os.getenv("AGENT_REACH_ENABLED", "1").lower() not in {"0", "false", "no"}
-AGENT_REACH_TIMEOUT = 15
+AGENT_REACH_TIMEOUT = 8
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
 TAVILY_TIMEOUT = 12
 
@@ -193,7 +193,7 @@ class FirecrawlGuard:
 ENGINES = ["yahoo", "duckduckgo", "yandex", "brave", "bing"]
 LAST_RESORT_ENGINES = []
 MAX_PARALLEL_SEARCHES = 3
-FETCH_BUDGET_SECONDS = 14
+FETCH_BUDGET_SECONDS = 22
 
 _search_gate = threading.Semaphore(MAX_PARALLEL_SEARCHES)
 _rotation = [0]
@@ -380,8 +380,15 @@ def gather(query, want, guard=None, on_page=None, scholarly=False):
 
 
 def gather_urls(urls, want, guard=None, on_page=None, query=None):
-    """Like gather(), for a list of URLs you already have (normal mode searches first)."""
-    hits = [{"url": u, "title": ""} for u in urls if _is_valid_http_url(u) and not _blocked(u)]
+    """Like gather(), for a list of URLs or hit dicts you already have."""
+    hits = []
+    for item in urls:
+        if isinstance(item, dict):
+            u = (item.get("url") or "").strip()
+            if _is_valid_http_url(u) and not _blocked(u):
+                hits.append(item)
+        elif _is_valid_http_url(item) and not _blocked(item):
+            hits.append({"url": item, "title": ""})
     if not hits:
         return [], []
     return _fetch_hits(hits, want, guard, on_page, query=query)
@@ -406,10 +413,11 @@ def _fetch_hits(hits, want, guard, on_page, budget=FETCH_BUDGET_SECONDS, scholar
         text = fetch_text(hit["url"])
         if text and is_relevant_to_query(f"{hit.get('title', '')} {text}", query):
             return text, "direct"
-        if not text and is_real_content(hit.get("snippet", "")) and is_relevant_to_query(
-            f"{hit.get('title', '')} {hit.get('snippet', '')}", query
+        snippet = _clean_extracted_text(hit.get("snippet", ""))
+        if not text and len(snippet) >= 200 and is_relevant_to_query(
+            f"{hit.get('title', '')} {snippet}", query
         ):
-            return _clean_extracted_text(hit["snippet"]), "search-snippet"
+            return snippet, "search-snippet"
         if scholarly:
             rescued = doi_abstract(hit["url"])
             if rescued and is_relevant_to_query(rescued["text"], query):
