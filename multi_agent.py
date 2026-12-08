@@ -92,34 +92,32 @@ def _short_url(url):
     return re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
 
 
-def _groq_chat(prompt, on_event=None, agent=None, retry_message="Model call failed"):
+def _groq_chat(prompt, on_event=None, agent=None, retry_message="Model call failed",
+               model="openai/gpt-oss-120b", fallback_model=None):
     """
-    Ask Groq for a completion, retrying up to 3 times with a 10s pause.
+    Ask Groq for a completion, retrying up to 3 times with short pauses.
 
-    All four agents (planner, researcher, synthesizer, verifier) had an
-    identical copy of this loop. Pulling it into one function means a retry
-    only has to be reported to the UI in one place, and there is one place to
-    change if the model name ever changes.
-
-    Returns the model's text, or None if all 3 attempts failed. Callers decide
-    what to do about None, exactly as they did before.
+    Returns the model's text, or None if all attempts failed.
     """
+    models = [model] + ([fallback_model] if fallback_model and fallback_model != model else [])
     for attempt in range(3):
+        chosen = models[min(attempt, len(models) - 1)]
         try:
+            kwargs = {"reasoning_effort": "low"} if "gpt-oss" in chosen else {}
             response = groq_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
+                model=chosen,
                 messages=[{"role": "user", "content": prompt}],
-                reasoning_effort="low",
+                **kwargs,
             )
             return response.choices[0].message.content
         except Exception as e:
-            print(f"Attempt {attempt + 1} failed: {e}")
+            print(f"Attempt {attempt + 1} ({chosen}) failed: {e}")
             if attempt < 2:
-                print("Retrying in 10 seconds...")
+                wait_s = 3 if attempt == 0 else 6
                 if agent:
                     _state(on_event, agent, "waiting",
-                           f"{retry_message} (attempt {attempt + 1}/3) - retrying in 10s...")
-                time.sleep(10)
+                           f"{retry_message} (attempt {attempt + 1}/3) - retrying in {wait_s}s...")
+                time.sleep(wait_s)
     return None
 
 
@@ -217,15 +215,11 @@ def scrape_url(url, guard=None):
 
 def research_subquestion(sub_question, index=0, on_event=None, guard=None):
     """
-    Research one sub-question.
-
-    `index` is new: it tells the UI which researcher sprite this work belongs
-    to. These run in parallel threads, so events from different researchers
-    will interleave -- that is expected, and is why each one is tagged.
+    Research one sub-question in parallel, filtering out off-topic pages.
     """
     agent = researcher_id(index)
     print(f"Researching: {sub_question}")
-    urls = find_urls(sub_question, num_results=5, on_event=on_event, agent=agent)
+    urls = find_urls(sub_question, num_results=4, on_event=on_event, agent=agent)
 
     content = ""
     sources = []
@@ -233,7 +227,9 @@ def research_subquestion(sub_question, index=0, on_event=None, guard=None):
         _state(on_event, agent, "reading", f"Reading {_short_url(url)}",
                url=_short_url(url), done=done, total=total)
 
-    pages, problems = web_sources.gather_urls(urls, want=5, guard=guard, on_page=on_page)
+    pages, problems = web_sources.gather_urls(
+        urls, want=3, guard=guard, on_page=on_page, query=sub_question
+    )
     for page in pages:
         content += f"\n\n---\nSource: {page['url']}\n\n{page['text'][:3000]}"
         sources.append(page["url"])
@@ -247,7 +243,10 @@ def research_subquestion(sub_question, index=0, on_event=None, guard=None):
 Based on the following scraped content, write a focused 150-200 word summary
 answering this question: "{sub_question}"
 
-Only use facts present in the content below. Do not add outside knowledge.
+Rules:
+- Only use facts present in the content below. Do not add outside knowledge.
+- Write clean prose without stray citation numbers like [1] or [2], and without unnecessary underscores.
+- If the provided content does not actually contain facts answering the question, reply with exactly: NO_RELEVANT_INFO
 
 Content:
 {content}
@@ -255,15 +254,19 @@ Content:
     _state(on_event, agent, "typing",
            f"Writing up {len(sources)} sources...",
            done=len(urls), total=len(urls), sources_used=len(sources))
-    summary_text = _groq_chat(prompt, on_event, agent, "Summary call failed")
+    summary_text = _groq_chat(
+        prompt, on_event, agent, "Summary call failed",
+        model="openai/gpt-oss-20b", fallback_model="openai/gpt-oss-120b",
+    )
 
-    if summary_text is None:
-        summary_text = "Summary generation failed."
-        _state(on_event, agent, "failed", "Could not write a summary.")
-    else:
-        _state(on_event, agent, "done",
-               f"Notes complete - {len(sources)} sources cited.",
-               sources_used=len(sources))
+    if summary_text is None or "NO_RELEVANT_INFO" in summary_text:
+        _state(on_event, agent, "failed",
+               "Could not write a summary." if summary_text is None else "Sources had no relevant facts.")
+        return {"question": sub_question, "summary": "No usable content found.", "sources": []}
+
+    _state(on_event, agent, "done",
+           f"Notes complete - {len(sources)} sources cited.",
+           sources_used=len(sources))
 
     return {"question": sub_question, "summary": summary_text, "sources": sources}
 
@@ -274,13 +277,15 @@ def synthesize_report(topic, research_results, on_event=None):
 
     prompt = f"""
 You are a research analyst. Below are summaries answering different sub-questions
-about the topic "{topic}". Merge them into one coherent, well-structured report.
+about the topic "{topic}". Merge them into one coherent, well-structured, professional report.
 
 Formatting rules:
 - Use clear markdown headers
 - Do not just concatenate the summaries — synthesize them, resolve any overlaps,
   and note if any sub-questions revealed contradicting information
-- List all sources once at the end, deduplicated
+- Keep the prose clean: do NOT include stray reference brackets like [1] or [2],
+  and do NOT use unnecessary underscores or raw scraping artifacts
+- List all sources once at the end as clean markdown bullet links, deduplicated
 - Keep it professional and concise
 
 Structure:

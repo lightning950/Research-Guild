@@ -1,7 +1,9 @@
 """Search and fetch research sources, using guarded paid fallbacks."""
 
+import json
 import threading
 import time
+import urllib.error
 import urllib.request
 import os
 import re
@@ -31,7 +33,9 @@ except ImportError:
 BLOCKED_DOMAINS = ["facebook.com", "twitter.com", "x.com", "instagram.com",
                    "linkedin.com", "tiktok.com", "pinterest.com"]
 AGENT_REACH_ENABLED = os.getenv("AGENT_REACH_ENABLED", "1").lower() not in {"0", "false", "no"}
-AGENT_REACH_TIMEOUT = 20
+AGENT_REACH_TIMEOUT = 15
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
+TAVILY_TIMEOUT = 12
 
 MIN_BALANCE = 100
 FIRECRAWL_PER_MINUTE = 8
@@ -186,28 +190,108 @@ class FirecrawlGuard:
                 if "Payment" in type(e).__name__ or "Insufficient credits" in str(e):
                     self.disabled_reason = "out of credits"
             return None
-ENGINES = ["brave", "duckduckgo", "bing", "yahoo"]
-LAST_RESORT_ENGINES = ["yandex"]
+ENGINES = ["yahoo", "duckduckgo", "yandex", "brave", "bing"]
+LAST_RESORT_ENGINES = []
 MAX_PARALLEL_SEARCHES = 3
-FETCH_BUDGET_SECONDS = 20
+FETCH_BUDGET_SECONDS = 14
 
 _search_gate = threading.Semaphore(MAX_PARALLEL_SEARCHES)
 _rotation = [0]
 _rotation_lock = threading.Lock()
+_tavily_exhausted = False
+
+_STOPWORDS = set("""a an and are as at be been but by can could did do does for from had has have how
+if in into is it its of on or should so than that the their them then there these they this to
+was were what when where which while who why will with would about after before between during
+more most other over same some such only own very just also any each few many much""".split())
+
+
+def _is_valid_http_url(url):
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _clean_extracted_text(text):
+    """Strip Wikipedia-style bracketed citation numbers/tags and collapse excess whitespace."""
+    if not text:
+        return ""
+    text = re.sub(r"\[(?:\d{1,4}|citation needed|edit|note \d+|clarification needed)\]", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def is_relevant_to_query(text, query):
+    """True when `text` shares enough meaningful keywords with `query` to avoid off-topic junk pages."""
+    if not query or not text:
+        return True
+    q_terms = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2 and w not in _STOPWORDS}
+    if not q_terms:
+        return True
+    sample = text[:6000].lower()
+    hits = sum(1 for t in q_terms if t in sample)
+    needed = 1 if len(q_terms) <= 2 else 2
+    return hits >= needed
+
+
+def _search_tavily(query, max_results=10):
+    """Search via Tavily API (1,000 free credits/month, no card). Returns (results, error)."""
+    global _tavily_exhausted
+    api_key = os.getenv("TAVILY_API_KEY", "").strip() or TAVILY_API_KEY
+    if not api_key or _tavily_exhausted:
+        return None, "tavily not configured"
+    payload = json.dumps({
+        "api_key": api_key,
+        "query": query,
+        "search_depth": "basic",
+        "max_results": min(max_results, 10),
+        "include_answer": False,
+        "include_raw_content": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.tavily.com/search",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "ResearchGuild/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TAVILY_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 402, 429, 432, 433):
+            if e.code in (401, 402, 432, 433):
+                _tavily_exhausted = True
+            return None, f"tavily HTTP {e.code}"
+        return None, f"tavily HTTP {e.code}"
+    except Exception as e:
+        return None, f"tavily {type(e).__name__}"
+
+    out = []
+    for item in data.get("results", []) or []:
+        url = (item.get("url") or "").strip()
+        if _is_valid_http_url(url) and not _blocked(url):
+            out.append({
+                "url": url,
+                "title": (item.get("title") or "").strip(),
+                "snippet": (item.get("content") or "").strip(),
+            })
+    if out:
+        return out, None
+    return None, "tavily returned no results"
 
 
 def search(query, max_results=10, retries=1):
     """
-    Web search through the ddgs library. Returns (results, error) where
+    Web search using Tavily API first (when TAVILY_API_KEY is set), falling back
+    to the free ddgs library. Returns (results, error) where
     results = [{"url", "title", "snippet"}] and error is None on success.
-
-    Each call starts with the next engine in rotation (so parallel scouts do
-    not all hammer one engine) and falls through the rest on failure. If every
-    engine fails, it waits briefly and tries the whole chain once more.
-    Measured under deep-mode load: 7 parallel searches, 5 answered in ~1.5s,
-    1 fell over to bing, 1 failed on every engine -- hence the retry round.
     """
+    tavily_hits, tavily_err = _search_tavily(query, max_results=max_results)
+    if tavily_hits:
+        return tavily_hits, None
+
     if DDGS is None:
+        if tavily_err and tavily_err != "tavily not configured":
+            return [], tavily_err
         raise SourcesUnavailable("The 'ddgs' package is not installed (pip install ddgs).")
     with _rotation_lock:
         first = _rotation[0] % len(ENGINES)
@@ -225,15 +309,15 @@ def search(query, max_results=10, retries=1):
                     continue
                 out = []
                 for h in hits:
-                    url = h.get("href") or h.get("url") or ""
-                    if url and not _blocked(url):
+                    url = (h.get("href") or h.get("url") or "").strip()
+                    if _is_valid_http_url(url) and not _blocked(url):
                         out.append({"url": url, "title": (h.get("title") or "").strip(),
                                     "snippet": (h.get("body") or "").strip()})
                 if out:
                     return out, None
                 errors.append(f"{engine}: no results")
             if attempt < retries:
-                time.sleep(1.5)
+                time.sleep(1.0)
     return [], "all search engines failed (" + ", ".join(errors[-6:]) + ")"
 
 
@@ -252,17 +336,21 @@ def fetch_text(url):
     """Download a page directly and extract its readable text. Free. None on failure."""
     if trafilatura is None:
         raise SourcesUnavailable("The 'trafilatura' package is not installed (pip install trafilatura).")
+    if not _is_valid_http_url(url):
+        return None
     try:
         html = trafilatura.fetch_url(url, config=_TRAF_CONFIG)
-        if not html:
-            return None
-        text = trafilatura.extract(html, include_comments=False, include_tables=True, config=_TRAF_CONFIG)
-        if is_real_content(text):
-            return text
+        if html:
+            text = _clean_extracted_text(
+                trafilatura.extract(html, include_comments=False, include_tables=True, config=_TRAF_CONFIG)
+            )
+            if is_real_content(text):
+                return text
     except Exception:
         pass
     text, _ = _agent_reach_text(url)
-    return text
+    cleaned = _clean_extracted_text(text) if text else None
+    return cleaned if is_real_content(cleaned) else None
 
 
 def gather(query, want, guard=None, on_page=None, scholarly=False):
@@ -287,19 +375,19 @@ def gather(query, want, guard=None, on_page=None, scholarly=False):
         problems.append(f"search failed for {query!r}: {err}")
     if not hits:
         return [], problems
-    pages, fetch_problems = _fetch_hits(hits, want, guard, on_page, scholarly=scholarly)
+    pages, fetch_problems = _fetch_hits(hits, want, guard, on_page, scholarly=scholarly, query=query)
     return pages, problems + fetch_problems
 
 
-def gather_urls(urls, want, guard=None, on_page=None):
+def gather_urls(urls, want, guard=None, on_page=None, query=None):
     """Like gather(), for a list of URLs you already have (normal mode searches first)."""
-    hits = [{"url": u, "title": ""} for u in urls if u and not _blocked(u)]
+    hits = [{"url": u, "title": ""} for u in urls if _is_valid_http_url(u) and not _blocked(u)]
     if not hits:
         return [], []
-    return _fetch_hits(hits, want, guard, on_page)
+    return _fetch_hits(hits, want, guard, on_page, query=query)
 
 
-def _fetch_hits(hits, want, guard, on_page, budget=FETCH_BUDGET_SECONDS, scholarly=False):
+def _fetch_hits(hits, want, guard, on_page, budget=FETCH_BUDGET_SECONDS, scholarly=False, query=None):
     """
     Fetch pages in parallel and return AS SOON AS `want` are readable.
 
@@ -316,17 +404,21 @@ def _fetch_hits(hits, want, guard, on_page, budget=FETCH_BUDGET_SECONDS, scholar
     def fetch_one(i):
         hit = hits[i]
         text = fetch_text(hit["url"])
-        if text:
+        if text and is_relevant_to_query(f"{hit.get('title', '')} {text}", query):
             return text, "direct"
+        if not text and is_real_content(hit.get("snippet", "")) and is_relevant_to_query(
+            f"{hit.get('title', '')} {hit.get('snippet', '')}", query
+        ):
+            return _clean_extracted_text(hit["snippet"]), "search-snippet"
         if scholarly:
             rescued = doi_abstract(hit["url"])
-            if rescued:
+            if rescued and is_relevant_to_query(rescued["text"], query):
                 if not hit["title"]:
                     hit["title"] = rescued["title"]
                 return rescued["text"], rescued["via"]
         if guard is not None and not enough.is_set():
-            text = guard.try_scrape(hit["url"])
-            if is_real_content(text):
+            text = _clean_extracted_text(guard.try_scrape(hit["url"]))
+            if is_real_content(text) and is_relevant_to_query(f"{hit.get('title', '')} {text}", query):
                 return text, "firecrawl"
         return None, None
 

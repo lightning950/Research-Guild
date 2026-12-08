@@ -16,8 +16,8 @@ import web_sources
 DEADLINE_SECONDS = 300
 SAFETY_RESERVE = 15
 SUB_QUESTIONS = (4, 5)
-SOURCES_ROUND_1 = 6
-SOURCES_ROUND_2 = 4
+SOURCES_ROUND_1 = 4
+SOURCES_ROUND_2 = 3
 EXCERPT_CHARS = 1800
 FIRECRAWL_CREDIT_CAP = 25
 PAPERS_PER_SCOUT = 2
@@ -26,16 +26,14 @@ MODELS = {
     "gpt-oss-120b":  {"id": "openai/gpt-oss-120b", "tpm": 8000,  "rpm": 30, "extra": {"reasoning_effort": "low"}},
     "gpt-oss-20b":   {"id": "openai/gpt-oss-20b",  "tpm": 8000,  "rpm": 30, "extra": {"reasoning_effort": "low"}},
     "qwen3.8-27b":   {"id": "qwen/qwen3.8-27b",    "tpm": 8000,  "rpm": 30, "extra": {}},
-    "compound-mini": {"id": "groq/compound-mini",  "tpm": 8000,  "rpm": 30, "extra": {},
-                      "also_charges": ["gpt-oss-120b"]},
 }
 ROLES = {
     "plan":    ["gpt-oss-120b", "qwen3.8-27b"],
-    "extract": ["qwen3.8-27b", "gpt-oss-20b", "gpt-oss-120b", "compound-mini"],
-    "review":  ["gpt-oss-120b", "qwen3.8-27b", "compound-mini"],
-    "write":   ["qwen3.8-27b", "gpt-oss-120b", "gpt-oss-20b", "compound-mini"],
-    "frame":   ["gpt-oss-120b", "qwen3.8-27b", "compound-mini"],
-    "verify":  ["qwen3.8-27b", "gpt-oss-120b", "gpt-oss-20b", "compound-mini"],
+    "extract": ["qwen3.8-27b", "gpt-oss-20b", "gpt-oss-120b"],
+    "review":  ["gpt-oss-120b", "qwen3.8-27b"],
+    "write":   ["qwen3.8-27b", "gpt-oss-120b", "gpt-oss-20b"],
+    "frame":   ["gpt-oss-120b", "qwen3.8-27b"],
+    "verify":  ["qwen3.8-27b", "gpt-oss-120b", "gpt-oss-20b"],
 }
 
 BLOCKED_DOMAINS = ["facebook.com", "twitter.com", "x.com", "instagram.com",

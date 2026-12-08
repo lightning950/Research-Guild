@@ -1315,8 +1315,10 @@ body {
 .dialogue {
   flex: none;
   margin: 4px 0 0;
-  padding: 7px 10px 6px;
-  min-height: 0;
+  padding: 7px 28px 6px 10px;
+  height: 58px;
+  min-height: 58px;
+  overflow: hidden;
 }
 
 .dialogue__text {
